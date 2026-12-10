@@ -1,7 +1,7 @@
 <div align="center">
   <img src="icon/icon.png" alt="NexPDF Logo" width="96" />
   <h1>NexPDF</h1>
-  <p><strong>Aplicativo desktop moderno para extrair páginas e unir arquivos PDF com interface Fluent Design no Windows.</strong></p>
+  <p><strong>Aplicativo desktop moderno e totalmente offline para extrair páginas e unir arquivos PDF com interface Fluent Design no Windows.</strong></p>
 
   <p>
     🇧🇷 <strong>Português (PT-BR)</strong> &nbsp;|&nbsp;
