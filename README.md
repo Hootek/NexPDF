@@ -87,3 +87,4 @@ python -m unittest -v test_pdf_core.py
 - [PySide6](https://doc.qt.io/qtforpython-6/) & [PySide6-Fluent-Widgets](https://qfluentwidgets.com/)
 - [pypdf](https://pypdf.readthedocs.io/) & [PyMuPDF](https://pymupdf.readthedocs.io/)
 - [Pillow](https://python-pillow.org/) & [PyInstaller](https://pyinstaller.org/)
+
