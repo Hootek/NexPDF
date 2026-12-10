@@ -146,3 +146,52 @@ def extract_pdf_pages(
 
     except Exception as e:
         return False, f"Erro ao processar PDF: {str(e)}"
+
+
+def get_pdf_page_count(pdf_path: str) -> int:
+    """
+    Retorna a quantidade de páginas de um arquivo PDF.
+    """
+    reader = PdfReader(pdf_path)
+    return len(reader.pages)
+
+
+def merge_pdfs(
+    input_pdf_paths: List[str],
+    output_pdf_path: str,
+    progress_callback: Optional[Callable[[int, int], None]] = None
+) -> Tuple[bool, str]:
+    """
+    Une múltiplos arquivos PDF na ordem informada em 'input_pdf_paths'
+    e salva o documento resultante em 'output_pdf_path'.
+    """
+    try:
+        if not input_pdf_paths or len(input_pdf_paths) < 2:
+            return False, "Selecione pelo menos 2 arquivos PDF para unir."
+
+        readers = [PdfReader(path) for path in input_pdf_paths]
+        total_pages = sum(len(r.pages) for r in readers)
+
+        if total_pages == 0:
+            return False, "Os arquivos PDF selecionados não possuem páginas."
+
+        writer = PdfWriter()
+        processed_pages = 0
+
+        for reader in readers:
+            for page in reader.pages:
+                writer.add_page(page)
+                processed_pages += 1
+                if progress_callback:
+                    progress_callback(processed_pages, total_pages)
+
+        with open(output_pdf_path, "wb") as f_out:
+            writer.write(f_out)
+
+        return (
+            True,
+            f"União concluída com sucesso! {len(input_pdf_paths)} arquivos ({total_pages} páginas) unidos."
+        )
+
+    except Exception as e:
+        return False, f"Erro ao unir PDFs: {str(e)}"

@@ -1,1192 +1,1179 @@
 import os
 import sys
-import math
-import ctypes
-import threading
 import subprocess
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-from typing import Optional, List, Dict
-from pypdf import PdfReader
-from PIL import Image, ImageTk, ImageDraw
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Set
 
-# Importação do TkinterDnD2 (mecanismo OLE nativo no Windows)
-try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
-    HAS_TKINTERDND = True
-except ImportError:
-    HAS_TKINTERDND = False
-    TkinterDnD = None
-
-# Fallback suplementar windnd
-try:
-    import windnd
-    HAS_WINDND = True
-except ImportError:
-    HAS_WINDND = False
+from PySide6.QtCore import Qt, QThread, Signal, QSize
+from PySide6.QtGui import QIcon, QImage, QPixmap, QShortcut, QKeySequence, QDragEnterEvent, QDropEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QGridLayout,
+    QLabel,
+    QFileDialog,
+    QListWidgetItem,
+    QAbstractItemView,
+    QSizePolicy,
+    QFrame,
+)
+from qfluentwidgets import (
+    FluentWindow,
+    NavigationItemPosition,
+    FluentIcon,
+    Theme,
+    setTheme,
+    setThemeColor,
+    toggleTheme,
+    isDarkTheme,
+    qconfig,
+    CardWidget,
+    SimpleCardWidget,
+    PrimaryPushButton,
+    PushButton,
+    LineEdit,
+    ListWidget,
+    ProgressBar,
+    SmoothScrollArea,
+    FlowLayout,
+    InfoBar,
+    InfoBarPosition,
+    TitleLabel,
+    SubtitleLabel,
+    BodyLabel,
+    CaptionLabel,
+    StrongBodyLabel,
+    MessageBox,
+)
 
 from pdf_core import (
     parse_page_ranges,
     extract_pdf_pages,
     render_page_thumbnail,
-    indices_to_range_string
+    indices_to_range_string,
+    merge_pdfs,
+    get_pdf_page_count,
 )
 
 
-def apply_windows_dark_title_bar(root: tk.Tk, bg_hex="#0D1424", text_hex="#F8FAFC"):
-    """
-    Força a barra de título e a moldura da janela nativa do Windows 10/11 a usarem Dark Mode
-    com a cor hexadecimal exata do aplicativo (#0D1424).
-    """
+def resource_path(relative_path: str) -> str:
+    """Resolve asset paths both in development and PyInstaller bundles."""
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
+
+
+def format_file_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+def open_containing_folder(file_path: str) -> None:
+    if not file_path or not os.path.exists(file_path):
+        return
     if sys.platform == "win32":
-        try:
-            root.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
-            if not hwnd:
-                hwnd = root.winfo_id()
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(file_path)])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", file_path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(file_path)])
 
-            # Ativa modo escuro (DWMWA_USE_IMMERSIVE_DARK_MODE = 20 para Win11 / 19 para Win10 20H1+)
-            for dark_attr in (20, 19):
-                value = ctypes.c_int(1)
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                    hwnd, dark_attr, ctypes.byref(value), ctypes.sizeof(value)
-                )
 
-            def hex_to_bgr(h_str):
-                h_str = h_str.lstrip('#')
-                r, g, b = int(h_str[0:2], 16), int(h_str[2:4], 16), int(h_str[4:6], 16)
-                return (b << 16) | (g << 8) | r
+def pil_to_qpixmap(pil_img) -> QPixmap:
+    rgb = pil_img.convert("RGB")
+    data = rgb.tobytes("raw", "RGB")
+    qimg = QImage(data, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888)
+    return QPixmap.fromImage(qimg.copy())
 
-            # Define cor do fundo do título no Windows 11 (DWMWA_CAPTION_COLOR = 35)
-            caption_color = ctypes.c_int(hex_to_bgr(bg_hex))
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color)
-            )
 
-            # Define cor do texto no Windows 11 (DWMWA_TEXT_COLOR = 36)
-            text_color = ctypes.c_int(hex_to_bgr(text_hex))
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 36, ctypes.byref(text_color), ctypes.sizeof(text_color)
-            )
+# ============================================================================
+# BACKGROUND WORKERS
+# ============================================================================
 
-            # Define cor das bordas da janela no Windows 11 (DWMWA_BORDER_COLOR = 34)
-            border_color = ctypes.c_int(hex_to_bgr("#1E2A44"))
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 34, ctypes.byref(border_color), ctypes.sizeof(border_color)
-            )
-        except Exception as e:
-            print(f"Aviso ao aplicar Dark Mode na janela: {e}")
+class ThumbnailWorker(QThread):
+    thumbnail_ready = Signal(int, int, QPixmap)  # job_id, page_idx, pixmap
 
+    def __init__(self, job_id: int, pdf_path: str, total_pages: int, parent=None):
+        super().__init__(parent)
+        self.job_id = job_id
+        self.pdf_path = pdf_path
+        self.total_pages = total_pages
+        self._cancelled = False
 
-class PDFExtractorApp:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title("Extractor PDF Pro")
-        self.root.geometry("1180x760")
-        self.root.minsize(1040, 680)
+    def cancel(self) -> None:
+        self._cancelled = True
 
-        # Paleta de Cores (Deep Space / Dark Modern Theme baseado na referência)
-        self.colors = {
-            "bg": "#0B101D",
-            "header_bg": "#0D1424",
-            "card_bg": "#121A2D",
-            "card_border": "#1E2A44",
-            "card_hover": "#1A253D",
-            "dropzone_bg": "#0E1628",
-            "dropzone_border": "#2563EB",
-            "accent": "#2563EB",
-            "accent_hover": "#1D4ED8",
-            "accent_light": "#3B82F6",
-            "text": "#F8FAFC",
-            "text_muted": "#94A3B8",
-            "text_dim": "#64748B",
-            "entry_bg": "#090E1A",
-            "entry_border": "#1E2A44",
-            "success": "#10B981",
-            "error": "#EF4444",
-            "preset_bg": "#1A243B",
-            "preset_hover": "#2563EB",
-            "selected_card": "#152443",
-            "selected_border": "#2563EB",
-            "badge_blue": "#2563EB"
-        }
-
-        self.root.configure(bg=self.colors["bg"])
-
-        # Estado da janela
-        self.is_maximized = False
-        self._x = 0
-        self._y = 0
-
-        # Estado da aplicação
-        self.pdf_path: Optional[str] = None
-        self.total_pages: int = 0
-        self.file_size_mb: float = 0.0
-        self.parsed_pages: List[int] = []
-        self.is_processing: bool = False
-        
-        # Estado do visualizador principal e galeria
-        self.active_page_idx: int = 0  # Página ativa exibida no centro (base 0)
-        self.items_per_page: int = 12
-        self.thumbnail_cache: Dict[int, ImageTk.PhotoImage] = {}
-        self.main_view_cache: Dict[int, ImageTk.PhotoImage] = {}
-        self.tile_widgets: Dict[int, Dict] = {}
-        self.current_zoom_pct: int = 100
-
-        self.setup_styles()
-        self.create_widgets()
-        self.setup_keyboard_shortcuts()
-        self.setup_drag_and_drop()
-
-    def setup_styles(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-
-        style.configure(
-            "Custom.Horizontal.TProgressbar",
-            troughcolor=self.colors["entry_bg"],
-            background=self.colors["accent"],
-            thickness=8,
-            bordercolor=self.colors["card_border"]
-        )
-
-    def setup_keyboard_shortcuts(self):
-        """Atalhos globais de teclado (Ctrl+O, Ctrl+A, Ctrl+S, Esc)."""
-        self.root.bind("<Control-o>", lambda e: self.select_pdf_file())
-        self.root.bind("<Control-O>", lambda e: self.select_pdf_file())
-        self.root.bind("<Control-a>", lambda e: self.shortcut_select_all(e))
-        self.root.bind("<Control-A>", lambda e: self.shortcut_select_all(e))
-        self.root.bind("<Control-s>", lambda e: self.shortcut_extract(e))
-        self.root.bind("<Control-S>", lambda e: self.shortcut_extract(e))
-        self.root.bind("<Escape>", lambda e: self.clear_selection())
-
-    def shortcut_select_all(self, event=None):
-        if self.root.focus_get() != self.entry_pages:
-            self.preset_all()
-            return "break"
-
-    def shortcut_extract(self, event=None):
-        if self.btn_extract["state"] == tk.NORMAL:
-            self.start_extraction()
-            return "break"
-
-    def setup_drag_and_drop(self):
-        """Configura os ouvintes de Drag & Drop OLE (TkinterDnD) e WM_DROPFILES (windnd)."""
-        dnd_active = False
-
-        if HAS_TKINTERDND:
-            try:
-                self.root.drop_target_register(DND_FILES)
-                self.root.dnd_bind('<<Drop>>', self.on_tkinterdnd_drop)
-                if hasattr(self, 'dropzone_frame'):
-                    self.dropzone_frame.drop_target_register(DND_FILES)
-                    self.dropzone_frame.dnd_bind('<<Drop>>', self.on_tkinterdnd_drop)
-                dnd_active = True
-            except Exception as e:
-                print(f"Aviso TkinterDnD: {e}")
-
-        if HAS_WINDND:
-            try:
-                windnd.hook_dropfiles(self.root, func=self.on_windnd_drop)
-                dnd_active = True
-            except Exception as e:
-                print(f"Aviso windnd: {e}")
-
-        if not dnd_active:
-            print("Drag & Drop não disponível no ambiente.")
-
-    def on_tkinterdnd_drop(self, event):
-        if not event.data:
-            return
-        try:
-            files = self.root.tk.splitlist(event.data)
-            for item in files:
-                path = item.strip('{}').strip('"')
-                if os.path.isfile(path) and path.lower().endswith('.pdf'):
-                    self.load_pdf_from_path(path)
-                    break
-        except Exception as e:
-            print(f"Erro no drop: {e}")
-
-    def on_windnd_drop(self, files):
-        if not files:
-            return
-        for item in files:
-            path = item.decode('utf-8', errors='ignore') if isinstance(item, bytes) else str(item)
-            if os.path.isfile(path) and path.lower().endswith('.pdf'):
-                self.load_pdf_from_path(path)
-                break
-
-    # ------------------- LÓGICA DE MOVER & MAXIMIZAR JANELA -------------------
-    def start_move(self, event):
-        self._x = event.x
-        self._y = event.y
-
-    def do_move(self, event):
-        deltax = event.x - self._x
-        deltay = event.y - self._y
-        x = self.root.winfo_x() + deltax
-        y = self.root.winfo_y() + deltay
-        self.root.geometry(f"+{x}+{y}")
-
-    def toggle_maximize(self):
-        if self.is_maximized:
-            self.root.state('normal')
-            self.is_maximized = False
-            if hasattr(self, 'btn_max'):
-                self.btn_max.config(text="□")
-        else:
-            self.root.state('zoomed')
-            self.is_maximized = True
-            if hasattr(self, 'btn_max'):
-                self.btn_max.config(text="🗗")
-
-    def create_widgets(self):
-        # ------------------- 1. BARRA DE CABEÇALHO SUPERIOR (HEADER INTEGRADO) -------------------
-        top_bar = tk.Frame(self.root, bg=self.colors["header_bg"], height=52)
-        top_bar.pack(fill=tk.X, side=tk.TOP)
-        top_bar.pack_propagate(False)
-
-        # Suporte para arrastar janela pelo cabeçalho
-        top_bar.bind("<ButtonPress-1>", self.start_move)
-        top_bar.bind("<B1-Motion>", self.do_move)
-
-        brand_frame = tk.Frame(top_bar, bg=self.colors["header_bg"], padx=16)
-        brand_frame.pack(side=tk.LEFT, fill=tk.Y)
-        brand_frame.bind("<ButtonPress-1>", self.start_move)
-        brand_frame.bind("<B1-Motion>", self.do_move)
-
-        # Ícone de Documento azul no cabeçalho
-        lbl_app_icon = tk.Label(
-            brand_frame,
-            text="📄",
-            font=("Segoe UI Emoji", 15),
-            fg=self.colors["accent_light"],
-            bg=self.colors["header_bg"]
-        )
-        lbl_app_icon.pack(side=tk.LEFT, padx=(0, 8))
-
-        lbl_app_title = tk.Label(
-            brand_frame,
-            text="Extractor",
-            font=("Segoe UI", 13, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["header_bg"]
-        )
-        lbl_app_title.pack(side=tk.LEFT)
-
-        lbl_app_title_suffix = tk.Label(
-            brand_frame,
-            text="PDF Pro",
-            font=("Segoe UI", 13, "bold"),
-            fg=self.colors["accent_light"],
-            bg=self.colors["header_bg"]
-        )
-        lbl_app_title_suffix.pack(side=tk.LEFT, padx=(4, 16))
-
-        # Divisor vertical
-        lbl_sep = tk.Label(
-            brand_frame,
-            text="|",
-            font=("Segoe UI", 12),
-            fg=self.colors["card_border"],
-            bg=self.colors["header_bg"]
-        )
-        lbl_sep.pack(side=tk.LEFT, padx=(0, 16))
-
-        lbl_subtitle = tk.Label(
-            brand_frame,
-            text="Extraia e visualize páginas de qualquer arquivo PDF.",
-            font=("Segoe UI", 9),
-            fg=self.colors["text_muted"],
-            bg=self.colors["header_bg"]
-        )
-        lbl_subtitle.pack(side=tk.LEFT)
-
-        # Controles do Lado Direito (Configurações ⚙)
-        right_header = tk.Frame(top_bar, bg=self.colors["header_bg"])
-        right_header.pack(side=tk.RIGHT, fill=tk.Y)
-
-        btn_settings = tk.Button(
-            right_header,
-            text="⚙",
-            font=("Segoe UI Symbol", 12),
-            fg=self.colors["text_muted"],
-            bg=self.colors["header_bg"],
-            activebackground=self.colors["card_bg"],
-            activeforeground=self.colors["text"],
-            bd=0,
-            cursor="hand2",
-            padx=12,
-            command=self.show_about_dialog
-        )
-        btn_settings.pack(side=tk.RIGHT, fill=tk.Y)
-
-        # ------------------- 2. BARRA DE STATUS INFERIOR -------------------
-        self.status_bar = tk.Frame(self.root, bg=self.colors["header_bg"], height=34, padx=16)
-        self.status_bar.pack(fill=tk.X, side=tk.BOTTOM)
-        self.status_bar.pack_propagate(False)
-
-        self.lbl_status_indicator = tk.Label(
-            self.status_bar,
-            text="⚪  Nenhum PDF carregado",
-            font=("Segoe UI", 8, "bold"),
-            fg=self.colors["text_muted"],
-            bg=self.colors["header_bg"]
-        )
-        self.lbl_status_indicator.pack(side=tk.LEFT, pady=8)
-
-        lbl_shortcuts = tk.Label(
-            self.status_bar,
-            text="Atalhos:  Ctrl + O Abrir  |  Ctrl + A Selecionar todas  |  Ctrl + S Extrair  |  Esc Cancelar",
-            font=("Segoe UI", 8),
-            fg=self.colors["text_dim"],
-            bg=self.colors["header_bg"]
-        )
-        lbl_shortcuts.pack(side=tk.RIGHT, pady=8)
-
-        # ------------------- 3. CONTAINER PRINCIPAL (3 PAINÉIS) -------------------
-        main_container = tk.Frame(self.root, bg=self.colors["bg"], padx=16, pady=14)
-        main_container.pack(fill=tk.BOTH, expand=True)
-
-        # PAINEL ESQUERDO (Controles & Seleção) - Largura Fixa ~330px
-        left_panel = tk.Frame(main_container, bg=self.colors["bg"], width=330)
-        left_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=False, padx=(0, 14))
-        left_panel.pack_propagate(False)
-
-        # --- A. DROPZONE DE ARQUIVO ---
-        self.dropzone_frame = tk.Frame(
-            left_panel,
-            bg=self.colors["dropzone_bg"],
-            highlightbackground=self.colors["dropzone_border"],
-            highlightthickness=1,
-            padx=16,
-            pady=20,
-            cursor="hand2"
-        )
-        self.dropzone_frame.pack(fill=tk.X, pady=(0, 12))
-        self.dropzone_frame.bind("<Button-1>", lambda e: self.select_pdf_file())
-
-        lbl_dz_icon = tk.Label(
-            self.dropzone_frame,
-            text="📄➕",
-            font=("Segoe UI Emoji", 26),
-            fg=self.colors["accent_light"],
-            bg=self.colors["dropzone_bg"],
-            cursor="hand2"
-        )
-        lbl_dz_icon.pack(pady=(0, 4))
-        lbl_dz_icon.bind("<Button-1>", lambda e: self.select_pdf_file())
-
-        lbl_dz_title = tk.Label(
-            self.dropzone_frame,
-            text="Arraste seu PDF aqui",
-            font=("Segoe UI", 11, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["dropzone_bg"],
-            cursor="hand2"
-        )
-        lbl_dz_title.pack(pady=(0, 2))
-        lbl_dz_title.bind("<Button-1>", lambda e: self.select_pdf_file())
-
-        lbl_dz_sub = tk.Label(
-            self.dropzone_frame,
-            text="ou clique para selecionar um arquivo",
-            font=("Segoe UI", 8),
-            fg=self.colors["text_muted"],
-            bg=self.colors["dropzone_bg"],
-            cursor="hand2"
-        )
-        lbl_dz_sub.pack(pady=(0, 6))
-        lbl_dz_sub.bind("<Button-1>", lambda e: self.select_pdf_file())
-
-        lbl_dz_tag = tk.Label(
-            self.dropzone_frame,
-            text="PDF • Máx. 100 MB",
-            font=("Segoe UI", 7, "bold"),
-            fg=self.colors["text_dim"],
-            bg=self.colors["dropzone_bg"],
-            cursor="hand2"
-        )
-        lbl_dz_tag.pack()
-        lbl_dz_tag.bind("<Button-1>", lambda e: self.select_pdf_file())
-
-        # --- B. CARD DO ARQUIVO CARREGADO ---
-        self.file_info_card = tk.Frame(
-            left_panel,
-            bg=self.colors["card_bg"],
-            highlightbackground=self.colors["card_border"],
-            highlightthickness=1,
-            padx=12,
-            pady=12
-        )
-        self.file_info_card.pack(fill=tk.X, pady=(0, 12))
-
-        file_card_inner = tk.Frame(self.file_info_card, bg=self.colors["card_bg"])
-        file_card_inner.pack(fill=tk.X)
-
-        # Badge vermelho PDF
-        lbl_pdf_badge = tk.Label(
-            file_card_inner,
-            text="PDF",
-            font=("Segoe UI", 8, "bold"),
-            fg="#FFFFFF",
-            bg="#EF4444",
-            padx=6,
-            pady=4
-        )
-        lbl_pdf_badge.pack(side=tk.LEFT, padx=(0, 10))
-
-        file_meta_frame = tk.Frame(file_card_inner, bg=self.colors["card_bg"])
-        file_meta_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        self.lbl_file_name = tk.Label(
-            file_meta_frame,
-            text="Nenhum arquivo",
-            font=("Segoe UI", 9, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["card_bg"],
-            anchor="w"
-        )
-        self.lbl_file_name.pack(fill=tk.X)
-
-        self.lbl_file_meta = tk.Label(
-            file_meta_frame,
-            text="0 páginas • 0 MB",
-            font=("Segoe UI", 8),
-            fg=self.colors["text_muted"],
-            bg=self.colors["card_bg"],
-            anchor="w"
-        )
-        self.lbl_file_meta.pack(fill=tk.X, pady=(2, 0))
-
-        btn_change_pdf = tk.Button(
-            file_card_inner,
-            text="⇄ Trocar PDF",
-            font=("Segoe UI", 8, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["preset_bg"],
-            activebackground=self.colors["accent"],
-            activeforeground="#FFFFFF",
-            bd=0,
-            padx=8,
-            pady=4,
-            cursor="hand2",
-            command=self.select_pdf_file
-        )
-        btn_change_pdf.pack(side=tk.RIGHT)
-
-        # --- C. SEÇÃO SELEÇÃO DE PÁGINAS ---
-        selection_card = tk.Frame(
-            left_panel,
-            bg=self.colors["card_bg"],
-            highlightbackground=self.colors["card_border"],
-            highlightthickness=1,
-            padx=14,
-            pady=14
-        )
-        selection_card.pack(fill=tk.X, pady=(0, 12))
-
-        lbl_select_header = tk.Label(
-            selection_card,
-            text="⛶ Selecionar páginas",
-            font=("Segoe UI", 10, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["card_bg"],
-            anchor="w"
-        )
-        lbl_select_header.pack(fill=tk.X, pady=(0, 10))
-
-        # Campo de entrada de números de páginas
-        entry_box = tk.Frame(
-            selection_card,
-            bg=self.colors["entry_bg"],
-            highlightbackground=self.colors["entry_border"],
-            highlightthickness=1
-        )
-        entry_box.pack(fill=tk.X, pady=(0, 10))
-
-        self.entry_pages = tk.Entry(
-            entry_box,
-            font=("Consolas", 10),
-            bg=self.colors["entry_bg"],
-            fg=self.colors["text"],
-            insertbackground=self.colors["text"],
-            bd=0,
-            relief=tk.FLAT
-        )
-        self.entry_pages.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, ipady=6)
-        self.entry_pages.bind("<KeyRelease>", self.on_range_typed)
-
-        btn_clear_entry = tk.Button(
-            entry_box,
-            text="✕",
-            font=("Segoe UI", 9, "bold"),
-            fg=self.colors["text_muted"],
-            bg=self.colors["entry_bg"],
-            activebackground=self.colors["entry_bg"],
-            activeforeground=self.colors["error"],
-            bd=0,
-            cursor="hand2",
-            padx=8,
-            command=self.clear_selection
-        )
-        btn_clear_entry.pack(side=tk.RIGHT)
-
-        # Chips de presets
-        presets_frame = tk.Frame(selection_card, bg=self.colors["card_bg"])
-        presets_frame.pack(fill=tk.X, pady=(0, 12))
-
-        presets = [
-            ("Todas", self.preset_all),
-            ("Pares", self.preset_even),
-            ("Ímpares", self.preset_odd),
-            ("1ª Metade", self.preset_first_half),
-            ("2ª Metade", self.preset_second_half)
-        ]
-
-        for text, cmd in presets:
-            btn_chip = tk.Button(
-                presets_frame,
-                text=text,
-                font=("Segoe UI", 8),
-                fg=self.colors["text"],
-                bg=self.colors["preset_bg"],
-                activebackground=self.colors["accent"],
-                activeforeground="#FFFFFF",
-                bd=0,
-                padx=6,
-                pady=3,
-                cursor="hand2",
-                command=cmd
-            )
-            btn_chip.pack(side=tk.LEFT, padx=(0, 4), pady=2)
-
-        # Status da seleção (Contador + Botão Limpar)
-        sel_summary_frame = tk.Frame(selection_card, bg=self.colors["card_bg"])
-        sel_summary_frame.pack(fill=tk.X)
-
-        self.lbl_selected_count = tk.Label(
-            sel_summary_frame,
-            text="✔ 0 páginas selecionadas",
-            font=("Segoe UI", 8, "bold"),
-            fg=self.colors["accent_light"],
-            bg=self.colors["card_bg"],
-            anchor="w"
-        )
-        self.lbl_selected_count.pack(side=tk.LEFT)
-
-        btn_clear_all = tk.Button(
-            sel_summary_frame,
-            text="🗑 Limpar seleção",
-            font=("Segoe UI", 8),
-            fg=self.colors["text_muted"],
-            bg=self.colors["card_bg"],
-            activebackground=self.colors["card_bg"],
-            activeforeground=self.colors["error"],
-            bd=0,
-            cursor="hand2",
-            command=self.clear_selection
-        )
-        btn_clear_all.pack(side=tk.RIGHT)
-
-        # --- D. BOTÃO PRINCIPAL DE EXTRAÇÃO ---
-        action_area = tk.Frame(left_panel, bg=self.colors["bg"])
-        action_area.pack(fill=tk.X, side=tk.BOTTOM, pady=(10, 0))
-
-        self.btn_extract = tk.Button(
-            action_area,
-            text="⚡ Extrair páginas →",
-            font=("Segoe UI", 11, "bold"),
-            fg="#FFFFFF",
-            bg=self.colors["accent"],
-            activebackground=self.colors["accent_hover"],
-            activeforeground="#FFFFFF",
-            bd=0,
-            pady=12,
-            cursor="hand2",
-            state=tk.DISABLED,
-            command=self.start_extraction
-        )
-        self.btn_extract.pack(fill=tk.X, pady=(0, 6))
-
-        self.progress_bar = ttk.Progressbar(
-            action_area,
-            style="Custom.Horizontal.TProgressbar",
-            orient="horizontal",
-            mode="determinate"
-        )
-        self.progress_bar.pack(fill=tk.X, pady=(0, 4))
-
-        self.lbl_action_status = tk.Label(
-            action_area,
-            text="Carregue um arquivo PDF para iniciar.",
-            font=("Segoe UI", 8),
-            fg=self.colors["text_dim"],
-            bg=self.colors["bg"],
-            anchor="w"
-        )
-        self.lbl_action_status.pack(fill=tk.X)
-
-        # ------------------- PAINEL CENTRAL (VISUALIZADOR DA PÁGINA ATIVA) -------------------
-        center_panel = tk.Frame(
-            main_container,
-            bg=self.colors["card_bg"],
-            highlightbackground=self.colors["card_border"],
-            highlightthickness=1,
-            padx=14,
-            pady=14
-        )
-        center_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 14))
-
-        # Cabeçalho do Visualizador Central
-        viewer_header = tk.Frame(center_panel, bg=self.colors["card_bg"])
-        viewer_header.pack(fill=tk.X, pady=(0, 12))
-
-        lbl_viewer_title = tk.Label(
-            viewer_header,
-            text="📑 Visualizador de Miniaturas",
-            font=("Segoe UI", 10, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["card_bg"]
-        )
-        lbl_viewer_title.pack(side=tk.LEFT)
-
-        # Controles de Navegação Central (< Anterior | 3 de 42 | Próxima > | 100%)
-        center_nav_frame = tk.Frame(viewer_header, bg=self.colors["card_bg"])
-        center_nav_frame.pack(side=tk.RIGHT)
-
-        self.btn_prev_page = tk.Button(
-            center_nav_frame,
-            text="‹ Anterior",
-            font=("Segoe UI", 8, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["preset_bg"],
-            activebackground=self.colors["accent"],
-            activeforeground="#FFFFFF",
-            bd=0,
-            padx=8,
-            pady=3,
-            cursor="hand2",
-            state=tk.DISABLED,
-            command=self.show_prev_page
-        )
-        self.btn_prev_page.pack(side=tk.LEFT, padx=3)
-
-        self.lbl_page_indicator = tk.Label(
-            center_nav_frame,
-            text="0 de 0",
-            font=("Consolas", 9, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["entry_bg"],
-            padx=10,
-            pady=3
-        )
-        self.lbl_page_indicator.pack(side=tk.LEFT, padx=3)
-
-        self.btn_next_page = tk.Button(
-            center_nav_frame,
-            text="Próxima ›",
-            font=("Segoe UI", 8, "bold"),
-            fg=self.colors["text"],
-            bg=self.colors["preset_bg"],
-            activebackground=self.colors["accent"],
-            activeforeground="#FFFFFF",
-            bd=0,
-            padx=8,
-            pady=3,
-            cursor="hand2",
-            state=tk.DISABLED,
-            command=self.show_next_page
-        )
-        self.btn_next_page.pack(side=tk.LEFT, padx=3)
-
-        # Dropdown / Botão Zoom
-        self.lbl_zoom = tk.Label(
-            center_nav_frame,
-            text="🔍 100% ˅",
-            font=("Segoe UI", 8, "bold"),
-            fg=self.colors["text_muted"],
-            bg=self.colors["preset_bg"],
-            padx=8,
-            pady=3
-        )
-        self.lbl_zoom.pack(side=tk.LEFT, padx=(8, 0))
-
-        # Área Principal de Exibição do Documento PDF
-        self.main_view_container = tk.Frame(
-            center_panel,
-            bg=self.colors["entry_bg"],
-            highlightbackground=self.colors["card_border"],
-            highlightthickness=1
-        )
-        self.main_view_container.pack(fill=tk.BOTH, expand=True)
-
-        self.main_doc_label = tk.Label(
-            self.main_view_container,
-            text="Nenhum PDF carregado.\nArraste ou selecione um arquivo para visualizar.",
-            font=("Segoe UI", 10),
-            fg=self.colors["text_muted"],
-            bg=self.colors["entry_bg"]
-        )
-        self.main_doc_label.pack(expand=True)
-
-        # ------------------- PAINEL DIREITO (GALERIA DE MINIATURAS EM GRADE) -------------------
-        right_panel = tk.Frame(
-            main_container,
-            bg=self.colors["card_bg"],
-            highlightbackground=self.colors["card_border"],
-            highlightthickness=1,
-            width=240,
-            padx=10,
-            pady=10
-        )
-        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False)
-        right_panel.pack_propagate(False)
-
-        # Container Rolável para as miniaturas
-        self.gallery_canvas = tk.Canvas(
-            right_panel,
-            bg=self.colors["card_bg"],
-            bd=0,
-            highlightthickness=0
-        )
-        self.gallery_scrollbar = ttk.Scrollbar(
-            right_panel,
-            orient="vertical",
-            command=self.gallery_canvas.yview
-        )
-
-        self.gallery_inner = tk.Frame(self.gallery_canvas, bg=self.colors["card_bg"])
-        self.gallery_inner.bind(
-            "<Configure>",
-            lambda e: self.gallery_canvas.configure(scrollregion=self.gallery_canvas.bbox("all"))
-        )
-        self.gallery_canvas.create_window((0, 0), window=self.gallery_inner, anchor="nw")
-        self.gallery_canvas.configure(yscrollcommand=self.gallery_scrollbar.set)
-
-        self.gallery_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.gallery_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        # Suporte a rolagem com o scroll da roda do mouse
-        self.gallery_canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-
-    def _on_mousewheel(self, event):
-        if self.pdf_path and self.gallery_canvas.winfo_exists():
-            self.gallery_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-    # ------------------- LÓGICA DE CARREGAMENTO & NAVEGAÇÃO -------------------
-
-    def select_pdf_file(self):
-        file_path = filedialog.askopenfilename(
-            title="Selecionar arquivo PDF",
-            filetypes=[("Arquivos PDF (*.pdf)", "*.pdf"), ("Todos os arquivos", "*.*")]
-        )
-        if file_path:
-            self.load_pdf_from_path(file_path)
-
-    def load_pdf_from_path(self, file_path: str):
-        try:
-            reader = PdfReader(file_path)
-            self.total_pages = len(reader.pages)
-            self.pdf_path = file_path
-            self.file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-            file_name = os.path.basename(file_path)
-
-            # Reseta caches e estados
-            self.clear_gallery_widgets()
-            self.main_view_cache.clear()
-            self.active_page_idx = 0
-
-            # Atualiza informações do arquivo nos cards
-            self.lbl_file_name.config(text=file_name)
-            self.lbl_file_meta.config(text=f"{self.total_pages} páginas • {self.file_size_mb:.1f} MB")
-
-            # Atualiza barra de status
-            self.lbl_status_indicator.config(
-                text=f"🟢 PDF carregado • {self.total_pages} páginas",
-                fg=self.colors["success"]
-            )
-            self.lbl_action_status.config(
-                text="Pronto para extração. Escolha as páginas desejadas.",
-                fg=self.colors["text_muted"]
-            )
-
-            # Seleciona por padrão todas as páginas
-            self.entry_pages.delete(0, tk.END)
-            self.entry_pages.insert(0, f"1-{self.total_pages}")
-            self.validate_range()
-
-            # Renderiza galeria lateral e página central ativa
-            self.render_main_page_viewer(self.active_page_idx)
-            self.render_gallery()
-
-        except Exception as e:
-            messagebox.showerror("Erro ao Abrir PDF", f"Não foi possível abrir o arquivo PDF:\n{str(e)}")
-
-    def render_main_page_viewer(self, page_idx: int):
-        """Renderiza a página atual em alta qualidade no painel central."""
-        if not self.pdf_path or self.total_pages == 0:
-            return
-
-        self.active_page_idx = max(0, min(page_idx, self.total_pages - 1))
-        
-        # Atualiza controles de navegação
-        self.lbl_page_indicator.config(text=f"{self.active_page_idx + 1} de {self.total_pages}")
-        self.btn_prev_page.config(state=tk.NORMAL if self.active_page_idx > 0 else tk.DISABLED)
-        self.btn_next_page.config(state=tk.NORMAL if self.active_page_idx < self.total_pages - 1 else tk.DISABLED)
-
-        # Se já estiver em cache, aplica direto
-        if self.active_page_idx in self.main_view_cache:
-            photo = self.main_view_cache[self.active_page_idx]
-            self.main_doc_label.config(image=photo, text="")
-            self.main_doc_label.image = photo
-            return
-
-        self.main_doc_label.config(image="", text="Carregando visualização...")
-
-        target_path = self.pdf_path
-        target_idx = self.active_page_idx
-
-        def load_main_async():
-            img = render_page_thumbnail(target_path, target_idx, target_width=440, target_height=600)
-            if img:
-                draw = ImageDraw.Draw(img)
-                tag_text = f"{target_idx + 1} / {self.total_pages}"
-                w, h = img.size
-                draw.text((w - 55, h - 25), tag_text, fill=(100, 116, 139))
-                
-                self.root.after(
-                    0,
-                    lambda: self.apply_main_view_image(target_idx, img, target_path)
-                )
-
-        threading.Thread(target=load_main_async, daemon=True).start()
-
-    def apply_main_view_image(self, page_idx: int, img: Image.Image, target_path: str):
-        if self.pdf_path != target_path or self.active_page_idx != page_idx:
-            return
-        try:
-            photo = ImageTk.PhotoImage(img, master=self.root)
-            self.main_view_cache[page_idx] = photo
-            self.main_doc_label.config(image=photo, text="")
-            self.main_doc_label.image = photo
-        except Exception as e:
-            print(f"Erro ao aplicar imagem principal: {e}")
-
-    def show_prev_page(self):
-        if self.active_page_idx > 0:
-            self.active_page_idx -= 1
-            self.render_main_page_viewer(self.active_page_idx)
-
-    def show_next_page(self):
-        if self.active_page_idx < self.total_pages - 1:
-            self.active_page_idx += 1
-            self.render_main_page_viewer(self.active_page_idx)
-
-    # ------------------- GALERIA LATERAL DIREITA DE MINIATURAS -------------------
-
-    def clear_gallery_widgets(self):
-        for widget in self.gallery_inner.winfo_children():
-            for child in widget.winfo_children():
-                if isinstance(child, tk.Label):
-                    child.config(image="")
-                    child.image = None
-            widget.destroy()
-        self.tile_widgets.clear()
-        self.thumbnail_cache.clear()
-
-    def render_gallery(self):
-        if not self.pdf_path or self.total_pages == 0:
-            return
-
-        self.clear_gallery_widgets()
-
-        cols = 2
-        current_pdf_path = self.pdf_path
-
+    def run(self) -> None:
         for idx in range(self.total_pages):
-            row = idx // cols
-            col = idx % cols
+            if self._cancelled:
+                return
+            pil_img = render_page_thumbnail(self.pdf_path, idx, target_width=132, target_height=176)
+            if self._cancelled:
+                return
+            if pil_img is not None:
+                self.thumbnail_ready.emit(self.job_id, idx, pil_to_qpixmap(pil_img))
 
-            is_selected = idx in self.parsed_pages
-            bg_color = self.colors["selected_card"] if is_selected else self.colors["card_bg"]
-            border_color = self.colors["selected_border"] if is_selected else self.colors["card_border"]
 
-            tile_frame = tk.Frame(
-                self.gallery_inner,
-                bg=bg_color,
-                highlightbackground=border_color,
-                highlightthickness=2,
-                padx=4,
-                pady=4,
-                cursor="hand2"
-            )
-            tile_frame.grid(row=row, column=col, padx=4, pady=6, sticky="nsew")
+class ExtractWorker(QThread):
+    progress = Signal(int, int)
+    finished_result = Signal(bool, str, str)  # success, message, output_path
 
-            thumb_container = tk.Frame(tile_frame, bg=bg_color)
-            thumb_container.pack()
+    def __init__(self, input_path: str, output_path: str, page_indices: List[int], parent=None):
+        super().__init__(parent)
+        self.input_path = input_path
+        self.output_path = output_path
+        self.page_indices = page_indices
 
-            img_label = tk.Label(thumb_container, bg=bg_color, text="...", fg=self.colors["text_dim"])
-            img_label.pack()
+    def run(self) -> None:
+        success, msg = extract_pdf_pages(
+            self.input_path,
+            self.output_path,
+            self.page_indices,
+            progress_callback=lambda cur, tot: self.progress.emit(cur, tot),
+        )
+        self.finished_result.emit(success, msg, self.output_path)
 
-            badge_lbl = tk.Label(
-                thumb_container,
-                text="✓" if is_selected else "",
-                font=("Segoe UI", 7, "bold"),
-                fg="#FFFFFF",
-                bg=self.colors["badge_blue"] if is_selected else bg_color
-            )
-            badge_lbl.place(relx=1.0, rely=0.0, anchor="ne", x=-2, y=2)
-            if not is_selected:
-                badge_lbl.place_forget()
 
-            lbl_num = tk.Label(
-                tile_frame,
-                text=str(idx + 1),
-                font=("Segoe UI", 9, "bold"),
-                fg=self.colors["accent_light"] if is_selected else self.colors["text_muted"],
-                bg=bg_color
-            )
-            lbl_num.pack(pady=(2, 0))
+class MergeWorker(QThread):
+    progress = Signal(int, int)
+    finished_result = Signal(bool, str, str)  # success, message, output_path
 
-            self.tile_widgets[idx] = {
-                "frame": tile_frame,
-                "badge": badge_lbl,
-                "lbl_num": lbl_num,
-                "img_label": img_label
-            }
+    def __init__(self, input_paths: List[str], output_path: str, parent=None):
+        super().__init__(parent)
+        self.input_paths = input_paths
+        self.output_path = output_path
 
-            for w in (tile_frame, thumb_container, img_label, lbl_num, badge_lbl):
-                w.bind("<Button-1>", lambda e, p=idx: self.on_tile_clicked(p))
+    def run(self) -> None:
+        success, msg = merge_pdfs(
+            self.input_paths,
+            self.output_path,
+            progress_callback=lambda cur, tot: self.progress.emit(cur, tot),
+        )
+        self.finished_result.emit(success, msg, self.output_path)
 
-            threading.Thread(
-                target=self.load_thumbnail_async,
-                args=(idx, img_label, current_pdf_path),
-                daemon=True
-            ).start()
 
-    def load_thumbnail_async(self, page_idx: int, img_label: tk.Label, target_pdf_path: str):
-        img = render_page_thumbnail(target_pdf_path, page_idx, target_width=85, target_height=115)
-        if img:
-            self.root.after(
-                0,
-                lambda: self.apply_thumbnail_main_thread(page_idx, img, img_label, target_pdf_path)
-            )
+# ============================================================================
+# REUSABLE METRO / FLUENT WIDGETS
+# ============================================================================
 
-    def apply_thumbnail_main_thread(self, page_idx: int, img: Image.Image, img_label: tk.Label, target_pdf_path: str):
-        if self.pdf_path != target_pdf_path or not img_label.winfo_exists():
-            return
-        try:
-            photo = ImageTk.PhotoImage(img, master=self.root)
-            self.thumbnail_cache[page_idx] = photo
-            img_label.config(image=photo, text="")
-            img_label.image = photo
-        except Exception as e:
-            print(f"Erro ao aplicar miniatura {page_idx}: {e}")
+class DropZoneWidget(QFrame):
+    files_dropped = Signal(list)
+    clicked = Signal()
 
-    def on_tile_clicked(self, page_idx: int):
-        self.render_main_page_viewer(page_idx)
-        self.toggle_page_selection(page_idx)
+    def __init__(self, title: str, subtitle: str, allow_multiple: bool = False, parent=None):
+        super().__init__(parent)
+        self.allow_multiple = allow_multiple
+        self._dragging = False
 
-    def toggle_page_selection(self, page_idx: int):
-        if page_idx in self.parsed_pages:
-            self.parsed_pages.remove(page_idx)
+        self.setAcceptDrops(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("dropZone")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 22, 20, 22)
+        layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.lbl_icon = QLabel("📄", self)
+        self.lbl_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_icon.setStyleSheet("font-size: 28px; background: transparent; border: none;")
+
+        self.lbl_title = StrongBodyLabel(title, self)
+        self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.lbl_subtitle = CaptionLabel(subtitle, self)
+        self.lbl_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        layout.addWidget(self.lbl_icon)
+        layout.addWidget(self.lbl_title)
+        layout.addWidget(self.lbl_subtitle)
+
+        self._apply_style()
+        qconfig.themeChanged.connect(self._apply_style)
+
+    def _apply_style(self) -> None:
+        dark = isDarkTheme()
+        if self._dragging:
+            bg = "rgba(0, 120, 212, 0.22)" if dark else "rgba(0, 120, 212, 0.12)"
+            border = "#0078D4"
         else:
-            self.parsed_pages.append(page_idx)
-            self.parsed_pages.sort()
+            bg = "rgba(255, 255, 255, 0.04)" if dark else "rgba(0, 0, 0, 0.03)"
+            border = "rgba(0, 120, 212, 0.55)" if dark else "rgba(0, 120, 212, 0.45)"
 
-        new_range_str = indices_to_range_string(self.parsed_pages)
-        self.entry_pages.delete(0, tk.END)
-        self.entry_pages.insert(0, new_range_str)
-        self.validate_range()
-
-    def update_gallery_highlights(self):
-        for idx, tile in self.tile_widgets.items():
-            if not tile["frame"].winfo_exists():
-                continue
-            is_selected = idx in self.parsed_pages
-            bg_color = self.colors["selected_card"] if is_selected else self.colors["card_bg"]
-            border_color = self.colors["selected_border"] if is_selected else self.colors["card_border"]
-
-            tile["frame"].config(bg=bg_color, highlightbackground=border_color)
-            tile["lbl_num"].config(
-                bg=bg_color,
-                fg=self.colors["accent_light"] if is_selected else self.colors["text_muted"]
-            )
-            tile["img_label"].config(bg=bg_color)
-            
-            if is_selected:
-                tile["badge"].config(text="✓", bg=self.colors["badge_blue"])
-                tile["badge"].place(relx=1.0, rely=0.0, anchor="ne", x=-2, y=2)
-            else:
-                tile["badge"].place_forget()
-
-    # ------------------- LÓGICA DE VALIDAÇÃO DE SELEÇÃO -------------------
-
-    def validate_range(self):
-        if not self.pdf_path or self.total_pages == 0:
-            self.lbl_selected_count.config(text="✔ 0 páginas selecionadas", fg=self.colors["text_muted"])
-            self.btn_extract.config(state=tk.DISABLED)
-            return False
-
-        range_str = self.entry_pages.get()
-        try:
-            pages = parse_page_ranges(range_str, self.total_pages)
-            self.parsed_pages = pages
-            count = len(pages)
-
-            self.lbl_selected_count.config(
-                text=f"✔ {count} páginas selecionadas",
-                fg=self.colors["accent_light"]
-            )
-            self.btn_extract.config(state=tk.NORMAL)
-            self.update_gallery_highlights()
-            return True
-        except ValueError:
-            self.parsed_pages = []
-            self.lbl_selected_count.config(text="❌ Seleção inválida", fg=self.colors["error"])
-            self.btn_extract.config(state=tk.DISABLED)
-            self.update_gallery_highlights()
-            return False
-
-    def on_range_typed(self, event=None):
-        self.validate_range()
-
-    def clear_selection(self):
-        self.entry_pages.delete(0, tk.END)
-        self.validate_range()
-
-    # PRESETS DE SELEÇÃO RÁPIDA
-    def preset_all(self):
-        if self.total_pages > 0:
-            self.entry_pages.delete(0, tk.END)
-            self.entry_pages.insert(0, f"1-{self.total_pages}")
-            self.validate_range()
-
-    def preset_even(self):
-        if self.total_pages > 0:
-            evens = [str(p) for p in range(2, self.total_pages + 1, 2)]
-            self.entry_pages.delete(0, tk.END)
-            self.entry_pages.insert(0, ", ".join(evens))
-            self.validate_range()
-
-    def preset_odd(self):
-        if self.total_pages > 0:
-            odds = [str(p) for p in range(1, self.total_pages + 1, 2)]
-            self.entry_pages.delete(0, tk.END)
-            self.entry_pages.insert(0, ", ".join(odds))
-            self.validate_range()
-
-    def preset_first_half(self):
-        if self.total_pages > 0:
-            half = max(1, self.total_pages // 2)
-            self.entry_pages.delete(0, tk.END)
-            self.entry_pages.insert(0, f"1-{half}")
-            self.validate_range()
-
-    def preset_second_half(self):
-        if self.total_pages > 0:
-            half = max(1, self.total_pages // 2)
-            start = half + 1 if self.total_pages > 1 else 1
-            self.entry_pages.delete(0, tk.END)
-            self.entry_pages.insert(0, f"{start}-{self.total_pages}")
-            self.validate_range()
-
-    # ------------------- PROCESSO DE EXTRAÇÃO E SALVAMENTO -------------------
-
-    def start_extraction(self):
-        if self.is_processing or not self.pdf_path or not self.parsed_pages:
-            return
-
-        base_name = os.path.splitext(os.path.basename(self.pdf_path))[0]
-        default_out_name = f"{base_name}_extraido.pdf"
-
-        output_path = filedialog.asksaveasfilename(
-            title="Salvar PDF Extraído como...",
-            initialfile=default_out_name,
-            defaultextension=".pdf",
-            filetypes=[("Arquivo PDF (*.pdf)", "*.pdf")]
+        self.setStyleSheet(
+            f"""
+            QFrame#dropZone {{
+                background-color: {bg};
+                border: 2px dashed {border};
+                border-radius: 8px;
+            }}
+            QFrame#dropZone:hover {{
+                background-color: {"rgba(0, 120, 212, 0.12)" if dark else "rgba(0, 120, 212, 0.08)"};
+                border-color: #0078D4;
+            }}
+            """
         )
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            pdf_paths = [
+                u.toLocalFile()
+                for u in event.mimeData().urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")
+            ]
+            if pdf_paths:
+                self._dragging = True
+                self._apply_style()
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._dragging = False
+        self._apply_style()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._dragging = False
+        self._apply_style()
+        pdf_paths = [
+            u.toLocalFile()
+            for u in event.mimeData().urls()
+            if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")
+        ]
+        if pdf_paths:
+            if not self.allow_multiple:
+                pdf_paths = [pdf_paths[0]]
+            self.files_dropped.emit(pdf_paths)
+            event.acceptProposedAction()
+
+
+class PageThumbnailCard(QFrame):
+    toggled = Signal(int)
+
+    def __init__(self, page_index: int, parent=None):
+        super().__init__(parent)
+        self.page_index = page_index
+        self._selected = False
+
+        self.setFixedSize(152, 214)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("pageCard")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self.lbl_thumb = QLabel("Carregando...", self)
+        self.lbl_thumb.setFixedSize(134, 168)
+        self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_thumb.setStyleSheet("border-radius: 4px; font-size: 11px;")
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(2, 0, 2, 0)
+
+        self.lbl_page_num = CaptionLabel(f"Página {page_index + 1}", self)
+        self.lbl_badge = QLabel("", self)
+        self.lbl_badge.setFixedSize(18, 18)
+        self.lbl_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        footer.addWidget(self.lbl_page_num)
+        footer.addStretch()
+        footer.addWidget(self.lbl_badge)
+
+        layout.addWidget(self.lbl_thumb, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addLayout(footer)
+
+        self._apply_style()
+        qconfig.themeChanged.connect(self._apply_style)
+
+    def set_pixmap(self, pixmap: QPixmap) -> None:
+        scaled = pixmap.scaled(
+            self.lbl_thumb.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.lbl_thumb.setPixmap(scaled)
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != selected:
+            self._selected = selected
+            self._apply_style()
+
+    def _apply_style(self) -> None:
+        dark = isDarkTheme()
+        thumb_bg = "#1A1F2B" if dark else "#F1F5F9"
+        thumb_fg = "#94A3B8" if dark else "#64748B"
+        self.lbl_thumb.setStyleSheet(
+            f"background-color: {thumb_bg}; color: {thumb_fg}; border-radius: 4px; font-size: 11px;"
+        )
+
+        if self._selected:
+            bg = "rgba(0, 120, 212, 0.22)" if dark else "rgba(0, 120, 212, 0.12)"
+            border = "#0078D4"
+            self.lbl_badge.setText("✓")
+            self.lbl_badge.setStyleSheet(
+                "background-color: #0078D4; color: #FFFFFF; border-radius: 9px; font-weight: bold; font-size: 11px;"
+            )
+        else:
+            bg = "rgba(255, 255, 255, 0.04)" if dark else "rgba(255, 255, 255, 0.85)"
+            border = "rgba(255, 255, 255, 0.09)" if dark else "rgba(0, 0, 0, 0.10)"
+            self.lbl_badge.setText("")
+            self.lbl_badge.setStyleSheet("background: transparent;")
+
+        self.setStyleSheet(
+            f"""
+            QFrame#pageCard {{
+                background-color: {bg};
+                border: 2px solid {border};
+                border-radius: 8px;
+            }}
+            QFrame#pageCard:hover {{
+                border-color: #0078D4;
+            }}
+            """
+        )
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.toggled.emit(self.page_index)
+        super().mousePressEvent(event)
+
+
+class MergePdfListWidget(ListWidget):
+    """ListWidget com suporte a reordenação por arraste e drop externo de PDFs."""
+
+    external_pdfs_dropped = Signal(list)
+    order_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSpacing(4)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            pdf_paths = [
+                u.toLocalFile()
+                for u in event.mimeData().urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")
+            ]
+            if pdf_paths:
+                event.acceptProposedAction()
+                return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            pdf_paths = [
+                u.toLocalFile()
+                for u in event.mimeData().urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")
+            ]
+            if pdf_paths:
+                self.external_pdfs_dropped.emit(pdf_paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+        self.order_changed.emit()
+
+
+# ============================================================================
+# PAGE 1: EXTRACT PAGES
+# ============================================================================
+
+class ExtractPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("extractPage")
+
+        self.current_pdf_path: Optional[str] = None
+        self.total_pages: int = 0
+        self.selected_pages: Set[int] = set()
+        self.page_cards: Dict[int, PageThumbnailCard] = {}
+        self.thumb_job_id: int = 0
+        self.thumb_worker: Optional[ThumbnailWorker] = None
+        self.extract_worker: Optional[ExtractWorker] = None
+        self.last_output_path: Optional[str] = None
+        self._syncing_text = False
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(24, 20, 24, 20)
+        root_layout.setSpacing(14)
+
+        # Page Header
+        header_layout = QVBoxLayout()
+        header_layout.setSpacing(2)
+        header_layout.addWidget(TitleLabel("Extrair Páginas", self))
+        header_layout.addWidget(
+            CaptionLabel("Arraste um PDF ou clique para carregar, selecione as páginas desejadas e exporte.", self)
+        )
+        root_layout.addLayout(header_layout)
+
+        # Body Split: Left Controls + Right Thumbnail Grid
+        content_layout = QHBoxLayout()
+        content_layout.setSpacing(16)
+
+        # --- LEFT PANEL ---
+        left_widget = QWidget(self)
+        left_widget.setFixedWidth(340)
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(12)
+
+        # DropZone
+        self.drop_zone = DropZoneWidget(
+            "Arraste seu PDF aqui",
+            "ou clique para selecionar um arquivo",
+            allow_multiple=False,
+            parent=self,
+        )
+        self.drop_zone.clicked.connect(self.browse_pdf)
+        self.drop_zone.files_dropped.connect(lambda paths: self.load_pdf(paths[0]))
+        left_layout.addWidget(self.drop_zone)
+
+        # File Info Card
+        info_card = SimpleCardWidget(self)
+        info_layout = QVBoxLayout(info_card)
+        info_layout.setContentsMargins(14, 12, 14, 12)
+        info_layout.setSpacing(4)
+
+        self.lbl_file_name = StrongBodyLabel("Nenhum arquivo carregado", info_card)
+        self.lbl_file_name.setWordWrap(True)
+        self.lbl_file_meta = CaptionLabel("Selecione um PDF para visualizar as páginas", info_card)
+        info_layout.addWidget(self.lbl_file_name)
+        info_layout.addWidget(self.lbl_file_meta)
+        left_layout.addWidget(info_card)
+
+        # Selection Card
+        sel_card = SimpleCardWidget(self)
+        sel_layout = QVBoxLayout(sel_card)
+        sel_layout.setContentsMargins(14, 12, 14, 12)
+        sel_layout.setSpacing(8)
+
+        sel_layout.addWidget(StrongBodyLabel("Intervalo de Páginas", sel_card))
+        self.txt_ranges = LineEdit(sel_card)
+        self.txt_ranges.setPlaceholderText("Ex: 1-3, 5, 8-10")
+        self.txt_ranges.setClearButtonEnabled(True)
+        self.txt_ranges.textChanged.connect(self._on_range_text_changed)
+        sel_layout.addWidget(self.txt_ranges)
+
+        preset_grid = QGridLayout()
+        preset_grid.setSpacing(6)
+        presets = [
+            ("Todas", self.select_all_pages),
+            ("Limpar", self.clear_selection),
+            ("Pares", self.select_even_pages),
+            ("Ímpares", self.select_odd_pages),
+            ("1ª Metade", self.select_first_half),
+            ("2ª Metade", self.select_second_half),
+        ]
+        for idx, (label, handler) in enumerate(presets):
+            btn = PushButton(label, sel_card)
+            btn.clicked.connect(handler)
+            preset_grid.addWidget(btn, idx // 2, idx % 2)
+        sel_layout.addLayout(preset_grid)
+        left_layout.addWidget(sel_card)
+
+        # Action Card
+        action_card = SimpleCardWidget(self)
+        action_layout = QVBoxLayout(action_card)
+        action_layout.setContentsMargins(14, 12, 14, 12)
+        action_layout.setSpacing(10)
+
+        self.lbl_selected_summary = BodyLabel("0 páginas selecionadas", action_card)
+        action_layout.addWidget(self.lbl_selected_summary)
+
+        self.progress_bar = ProgressBar(action_card)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        action_layout.addWidget(self.progress_bar)
+
+        self.btn_extract = PrimaryPushButton(FluentIcon.SAVE, "Extrair Páginas", action_card)
+        self.btn_extract.setEnabled(False)
+        self.btn_extract.clicked.connect(self.start_extraction)
+        action_layout.addWidget(self.btn_extract)
+
+        self.btn_open_folder = PushButton(FluentIcon.FOLDER, "Abrir Pasta do Arquivo", action_card)
+        self.btn_open_folder.setVisible(False)
+        self.btn_open_folder.clicked.connect(lambda: open_containing_folder(self.last_output_path or ""))
+        action_layout.addWidget(self.btn_open_folder)
+
+        left_layout.addWidget(action_card)
+        left_layout.addStretch()
+
+        content_layout.addWidget(left_widget)
+
+        # --- RIGHT PANEL (THUMBNAIL GRID) ---
+        right_card = SimpleCardWidget(self)
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(16, 14, 16, 14)
+        right_layout.setSpacing(10)
+
+        preview_header = QHBoxLayout()
+        preview_header.addWidget(SubtitleLabel("Pré-visualização das Páginas", right_card))
+        preview_header.addStretch()
+        self.lbl_preview_count = CaptionLabel("Nenhuma página carregada", right_card)
+        preview_header.addWidget(self.lbl_preview_count)
+        right_layout.addLayout(preview_header)
+
+        self.scroll_area = SmoothScrollArea(right_card)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setStyleSheet("background: transparent; border: none;")
+
+        self.grid_container = QWidget()
+        self.grid_container.setStyleSheet("background: transparent;")
+        self.flow_layout = FlowLayout(self.grid_container, needAni=False)
+        self.flow_layout.setContentsMargins(4, 4, 4, 4)
+        self.flow_layout.setHorizontalSpacing(12)
+        self.flow_layout.setVerticalSpacing(12)
+
+        self.scroll_area.setWidget(self.grid_container)
+        right_layout.addWidget(self.scroll_area, 1)
+
+        content_layout.addWidget(right_card, 1)
+        root_layout.addLayout(content_layout, 1)
+
+    def browse_pdf(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Selecionar arquivo PDF",
+            "",
+            "Arquivos PDF (*.pdf)",
+        )
+        if path:
+            self.load_pdf(path)
+
+    def load_pdf(self, pdf_path: str) -> None:
+        if not pdf_path or not os.path.exists(pdf_path):
+            return
+
+        self._stop_thumb_worker()
+
+        try:
+            page_count = get_pdf_page_count(pdf_path)
+            size_str = format_file_size(os.path.getsize(pdf_path))
+        except Exception as exc:
+            InfoBar.error(
+                title="Erro ao abrir PDF",
+                content=str(exc),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+                parent=self.window(),
+            )
+            return
+
+        self.current_pdf_path = pdf_path
+        self.total_pages = page_count
+        self.selected_pages.clear()
+        self.last_output_path = None
+        self.btn_open_folder.setVisible(False)
+        self.progress_bar.setValue(0)
+
+        self.lbl_file_name.setText(os.path.basename(pdf_path))
+        self.lbl_file_meta.setText(f"{page_count} página(s) • {size_str}")
+
+        self._rebuild_thumbnail_grid(page_count)
+        self._sync_selection_ui(update_text=True)
+
+        # Start async thumbnail rendering
+        self.thumb_job_id += 1
+        self.thumb_worker = ThumbnailWorker(self.thumb_job_id, pdf_path, page_count, self)
+        self.thumb_worker.thumbnail_ready.connect(self._on_thumbnail_ready)
+        self.thumb_worker.start()
+
+        InfoBar.success(
+            title="PDF carregado",
+            content=f"{os.path.basename(pdf_path)} ({page_count} páginas)",
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=2500,
+            parent=self.window(),
+        )
+
+    def _stop_thumb_worker(self) -> None:
+        if self.thumb_worker and self.thumb_worker.isRunning():
+            self.thumb_worker.cancel()
+            self.thumb_worker.wait(1500)
+        self.thumb_worker = None
+
+    def _rebuild_thumbnail_grid(self, page_count: int) -> None:
+        self.page_cards.clear()
+        while self.flow_layout.count():
+            item = self.flow_layout.takeAt(0)
+            widget = item.widget() if hasattr(item, "widget") else item
+            if widget is not None:
+                widget.deleteLater()
+
+        for idx in range(page_count):
+            card = PageThumbnailCard(idx, self.grid_container)
+            card.toggled.connect(self._toggle_page)
+            self.page_cards[idx] = card
+            self.flow_layout.addWidget(card)
+
+    def _on_thumbnail_ready(self, job_id: int, page_idx: int, pixmap: QPixmap) -> None:
+        if job_id != self.thumb_job_id:
+            return
+        card = self.page_cards.get(page_idx)
+        if card is not None:
+            card.set_pixmap(pixmap)
+
+    def _toggle_page(self, page_idx: int) -> None:
+        if page_idx in self.selected_pages:
+            self.selected_pages.remove(page_idx)
+        else:
+            self.selected_pages.add(page_idx)
+        self._sync_selection_ui(update_text=True)
+
+    def _on_range_text_changed(self, text: str) -> None:
+        if self._syncing_text or not self.current_pdf_path:
+            return
+        if not text.strip():
+            self.selected_pages.clear()
+            self._sync_selection_ui(update_text=False)
+            return
+        try:
+            parsed = parse_page_ranges(text, self.total_pages)
+            self.selected_pages = set(parsed)
+            self._sync_selection_ui(update_text=False)
+        except ValueError:
+            self.btn_extract.setEnabled(False)
+            self.lbl_selected_summary.setText("Intervalo inválido (ex: 1-3, 5)")
+
+    def _sync_selection_ui(self, update_text: bool) -> None:
+        for idx, card in self.page_cards.items():
+            card.set_selected(idx in self.selected_pages)
+
+        if update_text:
+            self._syncing_text = True
+            self.txt_ranges.setText(indices_to_range_string(sorted(self.selected_pages)))
+            self._syncing_text = False
+
+        count = len(self.selected_pages)
+        self.lbl_selected_summary.setText(f"{count} página(s) selecionada(s)")
+        if self.total_pages > 0:
+            self.lbl_preview_count.setText(f"{count} de {self.total_pages} selecionada(s)")
+        else:
+            self.lbl_preview_count.setText("Nenhuma página carregada")
+        self.btn_extract.setEnabled(bool(self.current_pdf_path and count > 0))
+
+    # Presets
+    def select_all_pages(self) -> None:
+        if self.total_pages > 0:
+            self.selected_pages = set(range(self.total_pages))
+            self._sync_selection_ui(update_text=True)
+
+    def clear_selection(self) -> None:
+        self.selected_pages.clear()
+        self._sync_selection_ui(update_text=True)
+
+    def select_even_pages(self) -> None:
+        if self.total_pages > 0:
+            self.selected_pages = {i for i in range(self.total_pages) if (i + 1) % 2 == 0}
+            self._sync_selection_ui(update_text=True)
+
+    def select_odd_pages(self) -> None:
+        if self.total_pages > 0:
+            self.selected_pages = {i for i in range(self.total_pages) if (i + 1) % 2 == 1}
+            self._sync_selection_ui(update_text=True)
+
+    def select_first_half(self) -> None:
+        if self.total_pages > 0:
+            half = max(1, (self.total_pages + 1) // 2)
+            self.selected_pages = set(range(half))
+            self._sync_selection_ui(update_text=True)
+
+    def select_second_half(self) -> None:
+        if self.total_pages > 0:
+            half = self.total_pages // 2
+            self.selected_pages = set(range(half, self.total_pages))
+            self._sync_selection_ui(update_text=True)
+
+    def start_extraction(self) -> None:
+        if not self.current_pdf_path or not self.selected_pages:
+            return
+
+        base_name = os.path.splitext(os.path.basename(self.current_pdf_path))[0]
+        suggested = os.path.join(os.path.dirname(self.current_pdf_path), f"{base_name}_extraido.pdf")
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salvar PDF Extraído",
+            suggested,
+            "Arquivos PDF (*.pdf)",
+        )
         if not output_path:
             return
 
-        self.is_processing = True
-        self.btn_extract.config(state=tk.DISABLED)
-        self.progress_bar["value"] = 0
-        self.lbl_action_status.config(text="Processando extração de páginas...", fg=self.colors["accent_light"])
+        self.btn_extract.setEnabled(False)
+        self.btn_open_folder.setVisible(False)
+        self.progress_bar.setValue(0)
 
-        threading.Thread(
-            target=self.run_extraction_thread,
-            args=(self.pdf_path, output_path, self.parsed_pages),
-            daemon=True
-        ).start()
+        self.extract_worker = ExtractWorker(
+            self.current_pdf_path,
+            output_path,
+            sorted(self.selected_pages),
+            self,
+        )
+        self.extract_worker.progress.connect(self._on_extract_progress)
+        self.extract_worker.finished_result.connect(self._on_extract_finished)
+        self.extract_worker.start()
 
-    def run_extraction_thread(self, input_path: str, output_path: str, page_indices: List[int]):
-        def progress_cb(current, total_steps):
-            percent = int((current / total_steps) * 100)
-            self.root.after(0, self.update_progress, percent, current, total_steps)
+    def _on_extract_progress(self, cur: int, total: int) -> None:
+        if total > 0:
+            self.progress_bar.setValue(int((cur / total) * 100))
 
-        success, message = extract_pdf_pages(input_path, output_path, page_indices, progress_callback=progress_cb)
-
-        self.root.after(0, self.on_extraction_complete, success, message, output_path)
-
-    def update_progress(self, percent: int, current: int, total: int):
-        self.progress_bar["value"] = percent
-        self.lbl_action_status.config(text=f"Processando página {current} de {total} ({percent}%)...")
-
-    def on_extraction_complete(self, success: bool, message: str, output_path: str):
-        self.is_processing = False
-        self.validate_range()
-
+    def _on_extract_finished(self, success: bool, msg: str, output_path: str) -> None:
+        self.btn_extract.setEnabled(bool(self.current_pdf_path and self.selected_pages))
         if success:
-            self.progress_bar["value"] = 100
-            self.lbl_action_status.config(text=f"✔ {message}", fg=self.colors["success"])
-
-            res = messagebox.askyesno(
-                "Extração Concluída",
-                f"{message}\n\nDeseja abrir a pasta onde o arquivo foi salvo?"
+            self.progress_bar.setValue(100)
+            self.last_output_path = output_path
+            self.btn_open_folder.setVisible(True)
+            InfoBar.success(
+                title="Extração concluída",
+                content=msg,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self.window(),
             )
-            if res:
-                folder = os.path.dirname(os.path.abspath(output_path))
-                if sys.platform == "win32":
-                    os.startfile(folder)
-                elif sys.platform == "darwin":
-                    subprocess.Popen(["open", folder])
-                else:
-                    subprocess.Popen(["xdg-open", folder])
         else:
-            self.lbl_action_status.config(text=f"❌ {message}", fg=self.colors["error"])
-            messagebox.showerror("Erro na Extração", message)
+            InfoBar.error(
+                title="Falha na extração",
+                content=msg,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000,
+                parent=self.window(),
+            )
 
-    def show_about_dialog(self):
-        messagebox.showinfo(
-            "Extractor PDF Pro",
-            "Extractor PDF Pro v2.0\n\nFerramenta de alta performance para extração e visualização de páginas em documentos PDF."
+    def shutdown(self) -> None:
+        self._stop_thumb_worker()
+
+
+# ============================================================================
+# PAGE 2: MERGE PDFS
+# ============================================================================
+
+@dataclass
+class PdfFileEntry:
+    path: str
+    pages: int
+    size_bytes: int
+
+
+class MergePage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mergePage")
+
+        self.merge_worker: Optional[MergeWorker] = None
+        self.last_output_path: Optional[str] = None
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(24, 20, 24, 20)
+        root_layout.setSpacing(14)
+
+        # Header
+        header_layout = QVBoxLayout()
+        header_layout.setSpacing(2)
+        header_layout.addWidget(TitleLabel("Unir PDFs", self))
+        header_layout.addWidget(
+            CaptionLabel(
+                "Adicione dois ou mais PDFs, arraste os itens (ou use Subir/Descer) para definir a ordem e una em um único arquivo.",
+                self,
+            )
+        )
+        root_layout.addLayout(header_layout)
+
+        # DropZone
+        self.drop_zone = DropZoneWidget(
+            "Arraste vários PDFs aqui",
+            "ou clique para adicionar arquivos à fila de união",
+            allow_multiple=True,
+            parent=self,
+        )
+        self.drop_zone.clicked.connect(self.browse_pdfs)
+        self.drop_zone.files_dropped.connect(self.add_pdfs)
+        root_layout.addWidget(self.drop_zone)
+
+        # List Card + Toolbar
+        list_card = SimpleCardWidget(self)
+        list_layout = QVBoxLayout(list_card)
+        list_layout.setContentsMargins(16, 14, 16, 14)
+        list_layout.setSpacing(10)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+
+        self.btn_add = PrimaryPushButton(FluentIcon.ADD, "Adicionar PDFs", list_card)
+        self.btn_add.clicked.connect(self.browse_pdfs)
+
+        self.btn_up = PushButton(FluentIcon.UP, "Subir", list_card)
+        self.btn_up.clicked.connect(self.move_selected_up)
+
+        self.btn_down = PushButton(FluentIcon.DOWN, "Descer", list_card)
+        self.btn_down.clicked.connect(self.move_selected_down)
+
+        self.btn_remove = PushButton(FluentIcon.DELETE, "Remover", list_card)
+        self.btn_remove.clicked.connect(self.remove_selected)
+
+        self.btn_clear = PushButton(FluentIcon.CLOSE, "Limpar", list_card)
+        self.btn_clear.clicked.connect(self.clear_list)
+
+        self.lbl_summary = CaptionLabel("0 arquivos • 0 páginas no total", list_card)
+
+        toolbar.addWidget(self.btn_add)
+        toolbar.addWidget(self.btn_up)
+        toolbar.addWidget(self.btn_down)
+        toolbar.addWidget(self.btn_remove)
+        toolbar.addWidget(self.btn_clear)
+        toolbar.addStretch()
+        toolbar.addWidget(self.lbl_summary)
+        list_layout.addLayout(toolbar)
+
+        self.list_widget = MergePdfListWidget(list_card)
+        self.list_widget.external_pdfs_dropped.connect(self.add_pdfs)
+        self.list_widget.order_changed.connect(self._refresh_item_labels)
+        self.list_widget.currentRowChanged.connect(lambda _: self._update_controls_state())
+        list_layout.addWidget(self.list_widget, 1)
+
+        root_layout.addWidget(list_card, 1)
+
+        # Bottom Action Card
+        action_card = SimpleCardWidget(self)
+        action_layout = QHBoxLayout(action_card)
+        action_layout.setContentsMargins(16, 12, 16, 12)
+        action_layout.setSpacing(12)
+
+        progress_col = QVBoxLayout()
+        progress_col.setSpacing(4)
+        self.lbl_status = CaptionLabel("Adicione pelo menos 2 arquivos PDF para habilitar a união.", action_card)
+        self.progress_bar = ProgressBar(action_card)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        progress_col.addWidget(self.lbl_status)
+        progress_col.addWidget(self.progress_bar)
+
+        self.btn_open_folder = PushButton(FluentIcon.FOLDER, "Abrir Pasta", action_card)
+        self.btn_open_folder.setVisible(False)
+        self.btn_open_folder.clicked.connect(lambda: open_containing_folder(self.last_output_path or ""))
+
+        self.btn_merge = PrimaryPushButton(FluentIcon.SAVE, "Unir PDFs", action_card)
+        self.btn_merge.setFixedWidth(160)
+        self.btn_merge.setEnabled(False)
+        self.btn_merge.clicked.connect(self.start_merge)
+
+        action_layout.addLayout(progress_col, 1)
+        action_layout.addWidget(self.btn_open_folder)
+        action_layout.addWidget(self.btn_merge)
+        root_layout.addWidget(action_card)
+
+        self._update_controls_state()
+
+    def browse_pdfs(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Selecionar arquivos PDF para unir",
+            "",
+            "Arquivos PDF (*.pdf)",
+        )
+        if paths:
+            self.add_pdfs(paths)
+
+    def add_pdfs(self, paths: List[str]) -> None:
+        added = 0
+        errors = []
+        for path in paths:
+            if not path or not os.path.exists(path):
+                continue
+            try:
+                pages = get_pdf_page_count(path)
+                size_bytes = os.path.getsize(path)
+                entry = PdfFileEntry(path=path, pages=pages, size_bytes=size_bytes)
+                item = QListWidgetItem()
+                item.setData(Qt.ItemDataRole.UserRole, entry)
+                item.setToolTip(path)
+                item.setSizeHint(QSize(0, 44))
+                self.list_widget.addItem(item)
+                added += 1
+            except Exception as exc:
+                errors.append(f"{os.path.basename(path)}: {exc}")
+
+        self._refresh_item_labels()
+        self._update_controls_state()
+
+        if added > 0:
+            self.progress_bar.setValue(0)
+            self.btn_open_folder.setVisible(False)
+            InfoBar.success(
+                title="Arquivos adicionados",
+                content=f"{added} arquivo(s) adicionado(s) à lista.",
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=2500,
+                parent=self.window(),
+            )
+        if errors:
+            InfoBar.warning(
+                title="Alguns arquivos não puderam ser lidos",
+                content="; ".join(errors[:2]),
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self.window(),
+            )
+
+    def _refresh_item_labels(self) -> None:
+        total_pages = 0
+        count = self.list_widget.count()
+        for row in range(count):
+            item = self.list_widget.item(row)
+            entry: PdfFileEntry = item.data(Qt.ItemDataRole.UserRole)
+            total_pages += entry.pages
+            name = os.path.basename(entry.path)
+            item.setText(
+                f"#{row + 1}   {name}   •   {entry.pages} pág.   •   {format_file_size(entry.size_bytes)}"
+            )
+
+        self.lbl_summary.setText(f"{count} arquivo(s) • {total_pages} página(s) no total")
+
+    def _update_controls_state(self) -> None:
+        count = self.list_widget.count()
+        row = self.list_widget.currentRow()
+        has_sel = 0 <= row < count
+
+        self.btn_up.setEnabled(has_sel and row > 0)
+        self.btn_down.setEnabled(has_sel and row < count - 1)
+        self.btn_remove.setEnabled(has_sel)
+        self.btn_clear.setEnabled(count > 0)
+        self.btn_merge.setEnabled(count >= 2)
+
+        if count >= 2:
+            self.lbl_status.setText("Pronto para unir os arquivos na ordem exibida acima.")
+        else:
+            self.lbl_status.setText("Adicione pelo menos 2 arquivos PDF para habilitar a união.")
+
+    def move_selected_up(self) -> None:
+        row = self.list_widget.currentRow()
+        if row > 0:
+            item = self.list_widget.takeItem(row)
+            self.list_widget.insertItem(row - 1, item)
+            self.list_widget.setCurrentRow(row - 1)
+            self._refresh_item_labels()
+            self._update_controls_state()
+
+    def move_selected_down(self) -> None:
+        row = self.list_widget.currentRow()
+        if 0 <= row < self.list_widget.count() - 1:
+            item = self.list_widget.takeItem(row)
+            self.list_widget.insertItem(row + 1, item)
+            self.list_widget.setCurrentRow(row + 1)
+            self._refresh_item_labels()
+            self._update_controls_state()
+
+    def remove_selected(self) -> None:
+        row = self.list_widget.currentRow()
+        if row >= 0:
+            self.list_widget.takeItem(row)
+            self._refresh_item_labels()
+            self._update_controls_state()
+
+    def clear_list(self) -> None:
+        self.list_widget.clear()
+        self.progress_bar.setValue(0)
+        self.btn_open_folder.setVisible(False)
+        self._refresh_item_labels()
+        self._update_controls_state()
+
+    def start_merge(self) -> None:
+        count = self.list_widget.count()
+        if count < 2:
+            return
+
+        paths: List[str] = []
+        for row in range(count):
+            entry: PdfFileEntry = self.list_widget.item(row).data(Qt.ItemDataRole.UserRole)
+            paths.append(entry.path)
+
+        default_dir = os.path.dirname(paths[0])
+        suggested = os.path.join(default_dir, "NexPDF_Unido.pdf")
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salvar PDF Unido",
+            suggested,
+            "Arquivos PDF (*.pdf)",
+        )
+        if not output_path:
+            return
+
+        self.btn_merge.setEnabled(False)
+        self.btn_open_folder.setVisible(False)
+        self.progress_bar.setValue(0)
+        self.lbl_status.setText("Unindo arquivos PDF...")
+
+        self.merge_worker = MergeWorker(paths, output_path, self)
+        self.merge_worker.progress.connect(self._on_merge_progress)
+        self.merge_worker.finished_result.connect(self._on_merge_finished)
+        self.merge_worker.start()
+
+    def _on_merge_progress(self, cur: int, total: int) -> None:
+        if total > 0:
+            self.progress_bar.setValue(int((cur / total) * 100))
+
+    def _on_merge_finished(self, success: bool, msg: str, output_path: str) -> None:
+        self._update_controls_state()
+        if success:
+            self.progress_bar.setValue(100)
+            self.last_output_path = output_path
+            self.lbl_status.setText(msg)
+            self.btn_open_folder.setVisible(True)
+            InfoBar.success(
+                title="PDFs unidos com sucesso",
+                content=msg,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self.window(),
+            )
+        else:
+            self.lbl_status.setText(msg)
+            InfoBar.error(
+                title="Erro ao unir PDFs",
+                content=msg,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000,
+                parent=self.window(),
+            )
+
+
+# ============================================================================
+# MAIN FLUENT / METRO WINDOW
+# ============================================================================
+
+class NexPDFWindow(FluentWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("NexPDF")
+        self.resize(1220, 780)
+        self.setMinimumSize(1020, 660)
+
+        icon_file = resource_path(os.path.join("icon", "icon.png"))
+        if os.path.exists(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
+
+        # Sub-pages
+        self.extract_page = ExtractPage(self)
+        self.merge_page = MergePage(self)
+
+        self._init_navigation()
+        self._init_shortcuts()
+
+    def _init_navigation(self) -> None:
+        self.addSubInterface(
+            self.extract_page,
+            FluentIcon.CUT,
+            "Extrair Páginas",
+            NavigationItemPosition.TOP,
+        )
+        self.addSubInterface(
+            self.merge_page,
+            FluentIcon.ADD_TO,
+            "Unir PDFs",
+            NavigationItemPosition.TOP,
         )
 
+        self.navigationInterface.addItem(
+            routeKey="toggleTheme",
+            icon=FluentIcon.CONSTRACT,
+            text="Alternar Tema",
+            onClick=self._toggle_theme,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
+        self.navigationInterface.addItem(
+            routeKey="about",
+            icon=FluentIcon.INFO,
+            text="Sobre",
+            onClick=self._show_about,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
 
-def main():
-    if HAS_TKINTERDND:
-        root = TkinterDnD.Tk()
-    else:
-        root = tk.Tk()
+    def _init_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._shortcut_open)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=self._shortcut_save)
 
-    # Define o ícone da janela e da barra de tarefas
-    icon_path = os.path.join(os.path.dirname(__file__), "icon.ico")
-    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
-        icon_path = os.path.join(sys._MEIPASS, "icon.ico")
+    def _shortcut_open(self) -> None:
+        if self.stackedWidget.currentWidget() is self.extract_page:
+            self.extract_page.browse_pdf()
+        else:
+            self.merge_page.browse_pdfs()
 
-    if os.path.exists(icon_path):
+    def _shortcut_save(self) -> None:
+        if self.stackedWidget.currentWidget() is self.extract_page:
+            self.extract_page.start_extraction()
+        else:
+            self.merge_page.start_merge()
+
+    def _toggle_theme(self) -> None:
+        toggleTheme()
+
+    def _show_about(self) -> None:
+        box = MessageBox(
+            "Sobre o NexPDF",
+            "NexPDF — Ferramenta moderna em Python com interface Fluent/Metro Design (PySide6).\n\n"
+            "• Extrair páginas específicas com pré-visualização em miniaturas\n"
+            "• Unir múltiplos PDFs com reordenação por arrastar e soltar\n"
+            "• Atalhos: Ctrl+O (Abrir/Adicionar) e Ctrl+S (Executar ação)",
+            self,
+        )
+        box.cancelButton.hide()
+        box.yesButton.setText("Fechar")
+        box.exec()
+
+    def closeEvent(self, event) -> None:
+        self.extract_page.shutdown()
+        super().closeEvent(event)
+
+
+def main() -> None:
+    if sys.platform == "win32":
         try:
-            root.iconbitmap(icon_path)
-        except Exception as e:
-            print(f"Aviso ao carregar ícone: {e}")
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Hootek.NexPDF.App")
+        except Exception:
+            pass
 
-    app = PDFExtractorApp(root)
-    apply_windows_dark_title_bar(root, "#0D1424", "#F8FAFC")
-    root.mainloop()
+    app = QApplication(sys.argv)
+    icon_file = resource_path(os.path.join("icon", "icon.png"))
+    if os.path.exists(icon_file):
+        app.setWindowIcon(QIcon(icon_file))
+
+    setTheme(Theme.DARK)
+    setThemeColor("#0078D4")  # Windows Metro / Fluent Blue
+
+    window = NexPDFWindow()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
