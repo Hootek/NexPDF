@@ -90,16 +90,21 @@ def indices_to_range_string(page_indices: List[int]) -> str:
     return ", ".join(ranges)
 
 
-def render_page_thumbnail(pdf_path: str, page_index: int, target_width: int = 120, target_height: int = 160) -> Optional[Image.Image]:
+def render_page_thumbnail(
+    pdf_path: str,
+    page_index: int,
+    target_width: int = 120,
+    target_height: int = 160,
+    dpi: int = 72,
+) -> Optional[Image.Image]:
     """
-    Renderiza uma miniatura de uma página específica do PDF usando PyMuPDF (fitz) e Pillow.
+    Renderiza uma miniatura ou pré-visualização de uma página específica do PDF usando PyMuPDF e Pillow.
     """
     try:
         doc = pymupdf.open(pdf_path)
         if 0 <= page_index < len(doc):
             page = doc.load_page(page_index)
-            # Renderiza a página em baixa resolução suficiente para thumbnail
-            pix = page.get_pixmap(dpi=72)
+            pix = page.get_pixmap(dpi=dpi)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
             img.thumbnail((target_width, target_height), Image.Resampling.LANCZOS)
             doc.close()
